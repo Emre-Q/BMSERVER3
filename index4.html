@@ -1,0 +1,930 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Selçuk Üniversitesi | Merkezi Tek Şifre Giriş Sistemi (SSO)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+                        mono: ['"JetBrains Mono"', 'monospace']
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body { background-color: #F8FAFC; color: #0B2447; }
+        .bg-selcuk-hero {
+            background-color: #0B2447;
+            background-image:
+                radial-gradient(at 0% 0%, rgba(25, 55, 109, 0.92) 0px, transparent 55%),
+                radial-gradient(at 100% 100%, rgba(217, 119, 6, 0.22) 0px, transparent 50%);
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased">
+    <div id="root" class="flex-1 flex flex-col"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo } = React;
+
+        function App() {
+            const [users, setUsers] = useState([]);
+            const [applications, setApplications] = useState([]);
+            const [announcements, setAnnouncements] = useState([]);
+            const [auditLogs, setAuditLogs] = useState([]);
+
+            // 'login' | '2fa' | 'challenge' | 'portal' | 'admin'
+            const [view, setView] = useState('login');
+            const [pendingUser, setPendingUser] = useState(null);
+            const [currentUser, setCurrentUser] = useState(null);
+            const [activeProfilId, setActiveProfilId] = useState(null);
+
+            const [username, setUsername] = useState('ahmet.yilmaz');
+            const [password, setPassword] = useState('123');
+            const [showPass, setShowPass] = useState(false);
+            const [loginError, setLoginError] = useState('');
+            const [loading, setLoading] = useState(false);
+
+            const [otpCode, setOtpCode] = useState('482915');
+            const [challengeInput, setChallengeInput] = useState('');
+
+            const urlParams = useMemo(() => new URLSearchParams(window.location.search), []);
+            const redirectUri = urlParams.get('redirect_uri');
+            const targetAppCode = urlParams.get('app_code') || 'staj-otomasyonu';
+            const targetAppName = urlParams.get('app_name') || 'Staj Otomasyonu';
+
+            const [toast, setToast] = useState(null);
+            const notify = (title, msg, type = 'info') => {
+                setToast({ title, msg, type });
+                setTimeout(() => setToast(null), 5000);
+            };
+
+            const loadBootstrap = async () => {
+                try {
+                    const res = await fetch('/api/sso/bootstrap');
+                    const data = await res.json();
+                    setUsers(data.users || []);
+                    setApplications(data.applications || []);
+                    setAnnouncements(data.announcements || []);
+                    setAuditLogs(data.auditLogs || []);
+
+                    if (data.currentSession) {
+                        const matched = (data.users || []).find(u => u.kullaniciId === data.currentSession.sub);
+                        if (matched) {
+                            setCurrentUser(matched);
+                            setActiveProfilId(matched.profiller?.[0]?.profilId || null);
+                            setView('portal');
+                        }
+                    }
+                } catch (e) {
+                    console.error(e);
+                }
+            };
+
+            useEffect(() => {
+                loadBootstrap();
+            }, []);
+
+            const activeProfil = useMemo(() => {
+                if (!currentUser || !currentUser.profiller) return null;
+                return currentUser.profiller.find(p => p.profilId === activeProfilId) || currentUser.profiller[0];
+            }, [currentUser, activeProfilId]);
+
+            // Alt otomasyondan gelen rollere göre görünür otomasyonları filtrele
+            const visibleApplications = useMemo(() => {
+                if (!currentUser) return [];
+                const activeOnes = applications.filter(a => a.status !== 'Pasif');
+                if (currentUser.isSsoAdmin) return activeOnes;
+                const allowedCodes = new Set((currentUser.appRoles || []).map(r => r.appCode));
+                return activeOnes.filter(app => allowedCodes.has(app.code));
+            }, [currentUser, applications]);
+
+            const getUserRoleForApp = (appCode) => {
+                if (!currentUser) return '';
+                if (currentUser.isSsoAdmin) return 'SSO Sistem Yöneticisi';
+                return (currentUser.appRoles || []).find(r => r.appCode === appCode)?.role || '';
+            };
+
+            const completeLoginFlow = async (userObj) => {
+                setCurrentUser(userObj);
+                const defProfil = userObj.profiller?.[0];
+                setActiveProfilId(defProfil?.profilId || null);
+                setPendingUser(null);
+
+                if (redirectUri) {
+                    const tokenRes = await fetch('/api/sso/issue-app-token', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            appCode: targetAppCode,
+                            kullaniciId: userObj.kullaniciId,
+                            profilId: defProfil?.profilId,
+                            customRedirectUri: redirectUri
+                        })
+                    });
+                    const tokenData = await tokenRes.json();
+                    if (tokenData.ok) {
+                        window.location.href = tokenData.redirectUrl;
+                        return;
+                    }
+                }
+
+                setView('portal');
+                notify('Oturum Açıldı', `${userObj.adSoyad} olarak giriş yapıldı; yetkili olduğunuz otomasyonlar listelendi.`, 'success');
+            };
+
+            const handleLogin = async (e) => {
+                e.preventDefault();
+                setLoginError('');
+                setLoading(true);
+                try {
+                    const res = await fetch('/api/sso/login', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            kullaniciAdi: username,
+                            sifre: password,
+                            device: navigator.userAgent.includes('Windows') ? 'Windows • Web Tarayıcı' : 'Masaüstü • Web Tarayıcı'
+                        })
+                    });
+                    const data = await res.json();
+                    if (data.auditLogs) setAuditLogs(data.auditLogs);
+
+                    if (!res.ok || (!data.dogrulandi && !data.ok)) {
+                        setLoginError(data.mesaj || 'Kullanıcı adı veya parola hatalı.');
+                        if (data.epostaGonderildi && data.demoOtpKod) {
+                            notify('E-Posta Güvenlik Kodu Gönderildi', `${data.kurumsalEposta} adresine kod iletildi (Demo Kod: ${data.demoOtpKod})`, 'warning');
+                        }
+                        setLoading(false);
+                        return;
+                    }
+
+                    const userObj = data.user;
+                    if (userObj.requiresChallenge) {
+                        setPendingUser({ ...userObj, beklemeDakika: userObj.beklemeDakika, demoOtpKod: userObj.demoOtpKod });
+                        setChallengeInput('');
+                        setView('challenge');
+                    } else if (userObj.is2FAEnabled) {
+                        setPendingUser(userObj);
+                        setOtpCode('482915');
+                        setView('2fa');
+                    } else {
+                        await completeLoginFlow(userObj);
+                    }
+                } catch {
+                    setLoginError('Sunucuya bağlanılamadı.');
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            const handleVerifyChallenge = async (e) => {
+                e.preventDefault();
+                const res = await fetch('/api/sso/verify-challenge', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ kullaniciId: pendingUser.kullaniciId, code: challengeInput })
+                });
+                const data = await res.json();
+                if (!data.ok) {
+                    notify('Kod Doğrulanamadı', data.hata || 'Hatalı kod.', 'error');
+                    return;
+                }
+                if (data.auditLogs) setAuditLogs(data.auditLogs);
+                if (pendingUser.is2FAEnabled) {
+                    setOtpCode('482915');
+                    setView('2fa');
+                } else {
+                    await completeLoginFlow(pendingUser);
+                }
+            };
+
+            const handleVerify2FA = async (e) => {
+                e.preventDefault();
+                if (otpCode.trim() !== '482915' && otpCode.trim() !== '123456') {
+                    notify('Hatalı Doğrulama Kodu', 'Demo 2FA kodu: 482915', 'error');
+                    return;
+                }
+                const res = await fetch('/api/sso/audit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        category: 'AUTH',
+                        user: pendingUser.username,
+                        kullaniciId: pendingUser.kullaniciId,
+                        action: '2FA_OTP_VERIFIED',
+                        detail: `${pendingUser.kurumsalEposta} 2FA kodu doğrulandı.`,
+                        success: true
+                    })
+                });
+                const d = await res.json();
+                if (d.auditLogs) setAuditLogs(d.auditLogs);
+                await completeLoginFlow(pendingUser);
+            };
+
+            const handleLaunchApp = async (app) => {
+                if (app.status !== 'Aktif') {
+                    notify(`${app.name} (${app.status})`, app.maintenanceMsg || 'Bu uygulama şu anda aktif değildir.', 'warning');
+                    return;
+                }
+
+                const res = await fetch('/api/sso/issue-app-token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        appCode: app.code,
+                        appId: app.id,
+                        kullaniciId: currentUser.kullaniciId,
+                        profilId: activeProfil?.profilId
+                    })
+                });
+                const data = await res.json();
+                if (!data.ok) {
+                    notify('Erişim Engellendi', data.hata || 'Yetkiniz bulunmuyor.', 'error');
+                    return;
+                }
+                if (data.auditLogs) setAuditLogs(data.auditLogs);
+
+                if (app.isLiveImplemented) {
+                    window.location.href = data.redirectUrl;
+                } else {
+                    notify('SSO Bilet Üretildi', `${app.name} için RS256 bilet oluşturuldu -> Dönüş: ${app.redirectUri}`, 'info');
+                }
+            };
+
+            const handleLogout = async () => {
+                await fetch('/api/sso/logout', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ kullaniciId: currentUser?.kullaniciId, username: currentUser?.username })
+                });
+                setCurrentUser(null);
+                setPendingUser(null);
+                setView('login');
+                loadBootstrap();
+                notify('Güvenli Çıkış', 'Oturum kapatıldı.', 'info');
+            };
+
+            return (
+                <div className="min-h-screen flex flex-col">
+                    {toast && (
+                        <div className="fixed bottom-4 right-4 z-50 max-w-sm w-full bg-[#0B2447] text-white p-4 rounded-2xl shadow-2xl border-l-4 border-amber-400 text-xs">
+                            <div className="font-extrabold mb-0.5">{toast.title}</div>
+                            <div className="text-slate-200">{toast.msg}</div>
+                        </div>
+                    )}
+
+                    {currentUser && (view === 'portal' || view === 'admin') && (
+                        <header className="bg-white border-b border-slate-200 shadow-sm sticky top-0 z-30">
+                            <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+                                <div className="flex items-center gap-3 cursor-pointer" onClick={() => setView('portal')}>
+                                    <div className="w-10 h-10 rounded-xl bg-[#0B2447] text-amber-400 flex items-center justify-center font-extrabold text-sm">SÜ</div>
+                                    <div>
+                                        <div className="font-extrabold text-sm text-[#0B2447]">SELÇUK ÜNİVERSİTESİ • MERKEZİ SSO</div>
+                                        <div className="text-[11px] text-slate-500">Role Göre Filtrelenmiş Otomasyon Portalı</div>
+                                    </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                        onClick={() => setView('portal')}
+                                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition ${view === 'portal' ? 'bg-[#0B2447] text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+                                    >
+                                        Yetkili Otomasyonlar ({visibleApplications.length})
+                                    </button>
+
+                                    {currentUser.isSsoAdmin && (
+                                        <button
+                                            onClick={() => setView('admin')}
+                                            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition ${view === 'admin' ? 'bg-amber-500 text-slate-950' : 'bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100'}`}
+                                        >
+                                            SSO Yönetim Paneli
+                                        </button>
+                                    )}
+
+                                    {currentUser.profiller && currentUser.profiller.length > 1 && activeProfil && (
+                                        <div className="flex items-center gap-1 bg-sky-50 border border-sky-200 p-1 rounded-xl">
+                                            <span className="text-[10px] font-bold text-[#19376D] px-1.5">Bölüm:</span>
+                                            {currentUser.profiller.map(p => (
+                                                <button
+                                                    key={p.profilId}
+                                                    onClick={() => setActiveProfilId(p.profilId)}
+                                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${activeProfil.profilId === p.profilId ? 'bg-[#0B2447] text-amber-300' : 'text-[#19376D] hover:bg-sky-100'}`}
+                                                >
+                                                    {p.bolumKodu} • {p.tur === 'CAP' ? 'ÇAP' : 'Anadal'}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
+
+                                    <div className="hidden md:block text-right px-2">
+                                        <div className="text-xs font-extrabold text-[#0B2447]">{currentUser.adSoyad}</div>
+                                        <div className="text-[10px] font-mono text-slate-500">{currentUser.kullaniciId}</div>
+                                    </div>
+
+                                    <button onClick={handleLogout} className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition">
+                                        Çıkış Yap
+                                    </button>
+                                </div>
+                            </div>
+                        </header>
+                    )}
+
+                    {/* GİRİŞ EKRANI */}
+                    {view === 'login' && (
+                        <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
+                            <div className="max-w-5xl w-full grid grid-cols-1 lg:grid-cols-12 bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden">
+                                <div className="lg:col-span-5 bg-selcuk-hero text-white p-8 flex flex-col justify-between">
+                                    <div>
+                                        <span className="inline-block px-3 py-1 rounded-full bg-white/10 text-amber-300 text-xs font-bold mb-5">
+                                            T.C. SELÇUK ÜNİVERSİTESİ
+                                        </span>
+                                        <h1 className="text-2xl sm:text-3xl font-extrabold leading-tight mb-3">
+                                            Merkezi Tek Şifre Giriş Sistemi (SSO)
+                                        </h1>
+                                        <p className="text-xs sm:text-sm text-slate-300 leading-relaxed mb-6">
+                                            Giriş yaptığınızda yalnızca alt otomasyonlardan gelen rollerinize uygun sistemler görünür. Üst üste 5 hatalı girişte artımlı bekleme ve e-posta güvenlik kodu uygulanır.
+                                        </p>
+
+                                        {announcements.filter(d => d.active).length > 0 && (
+                                            <div className="space-y-2.5">
+                                                <div className="text-[11px] uppercase tracking-wider text-amber-300 font-bold">Sistem Duyuruları</div>
+                                                {announcements.filter(d => d.active).map(d => (
+                                                    <div key={d.id} className="p-3 rounded-2xl bg-white/10 border border-white/10 text-xs">
+                                                        <div className="font-bold text-white">{d.title}</div>
+                                                        <div className="text-[11px] text-slate-300 mt-0.5">{d.body}</div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="mt-8 pt-4 border-t border-white/10 text-[11px] text-slate-300 font-mono">
+                                        OIDC / RS256 • Kademeli Güvenlik Koruması
+                                    </div>
+                                </div>
+
+                                <div className="lg:col-span-7 p-8 sm:p-10 flex flex-col justify-center">
+                                    {redirectUri && (
+                                        <div className="mb-5 p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950">
+                                            <strong>{targetAppName}</strong> uygulamasına erişmek için SSO oturumu açmanız gerekiyor.
+                                        </div>
+                                    )}
+
+                                    <h2 className="text-xl font-extrabold text-[#0B2447]">Kurumsal Hesap ile Giriş Yapın</h2>
+                                    <p className="text-xs text-slate-500 mt-1 mb-5">Demo hesap şifresi: <code className="font-mono font-bold text-[#19376D]">123</code></p>
+
+                                    <form onSubmit={handleLogin} className="space-y-4">
+                                        <div>
+                                            <label className="block text-xs font-bold text-slate-700 mb-1">Kurumsal Kullanıcı Adı</label>
+                                            <input type="text" value={username} onChange={e => setUsername(e.target.value)} className="w-full px-4 py-3 rounded-xl border border-slate-300 focus:border-[#19376D] outline-none text-sm font-medium" />
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-bold text-slate-700 mb-1">Parola</label>
+                                            <div className="relative">
+                                                <input type={showPass ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)} className="w-full px-4 py-3 pr-16 rounded-xl border border-slate-300 focus:border-[#19376D] outline-none text-sm font-medium" />
+                                                <button type="button" onClick={() => setShowPass(v => !v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500">
+                                                    {showPass ? 'Gizle' : 'Göster'}
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        {loginError && (
+                                            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                                                {loginError}
+                                            </div>
+                                        )}
+
+                                        <div className="flex flex-wrap gap-1.5 pt-1">
+                                            {[
+                                                { u: 'ahmet.yilmaz', label: 'ahmet.yilmaz (2 Otomasyon)' },
+                                                { u: 'ayse.demir', label: 'ayse.demir (3 Otomasyon + 2FA)' },
+                                                { u: 'zeynep.kara', label: 'zeynep.kara (1 Otomasyon)' },
+                                                { u: 'admin', label: 'admin (SSO Admin)' }
+                                            ].map(item => (
+                                                <button
+                                                    key={item.u}
+                                                    type="button"
+                                                    onClick={() => { setUsername(item.u); setPassword('123'); setLoginError(''); }}
+                                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${username === item.u ? 'bg-[#0B2447] text-white border-[#0B2447]' : 'bg-slate-50 text-slate-600 border-slate-200'}`}
+                                                >
+                                                    {item.label}
+                                                </button>
+                                            ))}
+                                        </div>
+
+                                        <button type="submit" disabled={loading} className="w-full py-3.5 rounded-xl bg-[#0B2447] hover:bg-[#19376D] text-white font-bold text-sm shadow-md transition">
+                                            {loading ? 'Doğrulanıyor...' : 'Giriş Yap'}
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 5+ HATALI GİRİŞ SONRASI E-POSTA DOĞRULAMA & KADEMELİ BEKLEME EKRANI */}
+                    {view === 'challenge' && pendingUser && (
+                        <div className="flex-1 flex items-center justify-center p-4">
+                            <div className="max-w-md w-full bg-white rounded-3xl border border-amber-300 p-8 shadow-lg text-center space-y-4">
+                                <span className="inline-block px-3 py-1 rounded-full bg-amber-100 text-amber-900 text-xs font-bold">
+                                    Kademeli Güvenlik Doğrulaması ({pendingUser.beklemeDakika} dk)
+                                </span>
+                                <h2 className="text-xl font-extrabold text-[#0B2447]">E-Posta Güvenlik Kodu Gerekli</h2>
+                                <p className="text-xs text-slate-600">
+                                    Üst üste hatalı girişler nedeniyle <strong>{pendingUser.kurumsalEposta}</strong> adresine doğrulama kodu gönderildi. (Demo Kod: <code className="font-mono font-bold">{pendingUser.demoOtpKod}</code>)
+                                </p>
+                                <form onSubmit={handleVerifyChallenge} className="space-y-4">
+                                    <input
+                                        type="text"
+                                        maxLength={6}
+                                        value={challengeInput}
+                                        onChange={e => setChallengeInput(e.target.value)}
+                                        placeholder="6 haneli kod"
+                                        className="w-full text-center font-mono text-2xl font-extrabold tracking-[0.35em] py-3 rounded-2xl border-2 border-slate-300 focus:border-[#19376D] outline-none"
+                                    />
+                                    <button type="submit" className="w-full py-3 rounded-xl bg-[#0B2447] hover:bg-[#19376D] text-white font-bold text-sm">
+                                        Kodu Doğrula ve Devam Et
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 2FA EKRANI */}
+                    {view === '2fa' && pendingUser && (
+                        <div className="flex-1 flex items-center justify-center p-4">
+                            <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-8 shadow-lg text-center space-y-4">
+                                <span className="inline-block px-3 py-1 rounded-full bg-purple-100 text-purple-800 text-xs font-bold">İki Aşamalı Doğrulama (2FA)</span>
+                                <h2 className="text-xl font-extrabold text-[#0B2447]">Kurumsal E-Posta Doğrulama Kodu</h2>
+                                <p className="text-xs text-slate-600">
+                                    <strong>{pendingUser.kurumsalEposta}</strong> adresine gönderilen kodu giriniz. (Demo: <code className="font-mono font-bold">482915</code>)
+                                </p>
+                                <form onSubmit={handleVerify2FA} className="space-y-4">
+                                    <input type="text" maxLength={6} value={otpCode} onChange={e => setOtpCode(e.target.value)} className="w-full text-center font-mono text-2xl font-extrabold tracking-[0.35em] py-3 rounded-2xl border-2 border-slate-300 focus:border-[#19376D] outline-none" />
+                                    <button type="submit" className="w-full py-3 rounded-xl bg-[#0B2447] hover:bg-[#19376D] text-white font-bold text-sm">
+                                        Doğrula ve Devam Et
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* PORTAL EKRANI (YALNIZCA YETKİLİ OLUNAN OTOMASYONLAR GÖRÜNÜR) */}
+                    {view === 'portal' && currentUser && (
+                        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-7 space-y-6">
+                            <div className="bg-selcuk-hero text-white rounded-3xl p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                                <div>
+                                    <div className="text-xs font-bold text-amber-300 mb-1">SSO Oturumu Aktif • Alt Otomasyon Rolleriniz Doğrulandı</div>
+                                    <h1 className="text-2xl font-extrabold">Hoş Geldiniz, {currentUser.adSoyad}</h1>
+                                    <p className="text-xs text-slate-300 mt-1">
+                                        {activeProfil ? `${activeProfil.bolumAdi} (${activeProfil.tur}) • No: ${activeProfil.ogrenciNo}` : currentUser.birim}
+                                    </p>
+                                </div>
+                                <div className="bg-white/10 border border-white/15 rounded-2xl px-4 py-3 font-mono text-xs">
+                                    <div className="text-slate-300 text-[10px]">KULLANICI ID & YETKİLİ MODÜL</div>
+                                    <div className="font-bold text-amber-300">{currentUser.kullaniciId} • {visibleApplications.length} Sistem</div>
+                                </div>
+                            </div>
+
+                            {announcements.filter(d => d.active).map(d => (
+                                <div key={d.id} className={`p-4 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${d.type === 'warning' ? 'bg-amber-50 border-amber-300 text-amber-950' : 'bg-sky-50 border-sky-200 text-[#0B2447]'}`}>
+                                    <div>
+                                        <span className="font-extrabold mr-2">[{d.type === 'warning' ? 'BAKIM / UYARI' : 'DUYURU'}] {d.title}:</span>
+                                        <span>{d.body}</span>
+                                    </div>
+                                    <span className="font-mono text-[10px] opacity-70 shrink-0">{d.date}</span>
+                                </div>
+                            ))}
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                                {visibleApplications.map(app => {
+                                    const roleLabel = getUserRoleForApp(app.code);
+                                    return (
+                                        <div key={app.id} className={`bg-white rounded-3xl border p-6 flex flex-col justify-between shadow-sm ${app.isLiveImplemented && app.status === 'Aktif' ? 'border-[#19376D] ring-2 ring-[#19376D]/10' : 'border-slate-200'}`}>
+                                            <div>
+                                                <div className="flex items-center justify-between gap-2 mb-3">
+                                                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                                                        Rol: {roleLabel}
+                                                    </span>
+                                                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${app.status === 'Bakımda' ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-600'}`}>
+                                                        {app.status}
+                                                    </span>
+                                                </div>
+                                                <h3 className="text-base font-extrabold text-[#0B2447]">{app.name}</h3>
+                                                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">{app.desc}</p>
+                                            </div>
+
+                                            <button
+                                                onClick={() => handleLaunchApp(app)}
+                                                className={`w-full mt-5 py-3 rounded-xl text-xs font-bold transition ${
+                                                    app.status === 'Bakımda'
+                                                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                                        : 'bg-[#0B2447] hover:bg-[#19376D] text-white shadow-sm'
+                                                }`}
+                                            >
+                                                {app.status === 'Bakımda' ? 'Bakım Bilgisini Gör' : 'Otomasyona Gir →'}
+                                            </button>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* SSO YÖNETİCİ PANELİ */}
+                    {view === 'admin' && currentUser && currentUser.isSsoAdmin && (
+                        <AdminDashboard
+                            applications={applications}
+                            setApplications={setApplications}
+                            announcements={announcements}
+                            setAnnouncements={setAnnouncements}
+                            auditLogs={auditLogs}
+                            setAuditLogs={setAuditLogs}
+                            notify={notify}
+                            onBack={() => setView('portal')}
+                        />
+                    )}
+                </div>
+            );
+        }
+
+        function AdminDashboard({ applications, setApplications, announcements, setAnnouncements, auditLogs, setAuditLogs, notify, onBack }) {
+            const [tab, setTab] = useState('apps');
+
+            const [userIdQuery, setUserIdQuery] = useState('SU-OGR-213311042');
+            const [matchedUsers, setMatchedUsers] = useState([]);
+            const [searchingUser, setSearchingUser] = useState(false);
+
+            const [newAppName, setNewAppName] = useState('');
+            const [newAppDesc, setNewAppDesc] = useState('');
+            const [newAppUrl, setNewAppUrl] = useState('');
+            const [newRedirectUri, setNewRedirectUri] = useState('');
+            const [newSsoLoginUrl, setNewSsoLoginUrl] = useState('/');
+
+            const [duyTitle, setDuyTitle] = useState('');
+            const [duyBody, setDuyBody] = useState('');
+            const [duyType, setDuyType] = useState('info');
+
+            // Log filtreleri
+            const [logCategory, setLogCategory] = useState('ALL');
+            const [onlyFailedLogs, setOnlyFailedLogs] = useState(false);
+            const [logSearch, setLogSearch] = useState('');
+
+            const searchSessionsByUserId = async (e) => {
+                if (e) e.preventDefault();
+                if (!userIdQuery.trim()) return;
+                setSearchingUser(true);
+                const res = await fetch(`/api/admin/user-sessions?query=${encodeURIComponent(userIdQuery.trim())}`);
+                const data = await res.json();
+                setMatchedUsers(data.matchedUsers || []);
+                setSearchingUser(false);
+            };
+
+            useEffect(() => {
+                searchSessionsByUserId();
+            }, []);
+
+            const handleRevokeByUserId = async (kullaniciId, clearCooldown = false) => {
+                const res = await fetch('/api/admin/revoke-user-sessions', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ kullaniciId, clearCooldown })
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    if (data.auditLogs) setAuditLogs(data.auditLogs);
+                    notify('Güncellendi', `${kullaniciId} için ${data.closedCount} oturum kapatıldı${clearCooldown ? ' ve bekleme süresi sıfırlandı' : ''}.`, 'success');
+                    searchSessionsByUserId();
+                }
+            };
+
+            const handleAppAction = async (payload) => {
+                const res = await fetch('/api/admin/applications', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    setApplications(data.applications);
+                    setAuditLogs(data.auditLogs);
+                    notify('Güncellendi', 'Otomasyon yapılandırması kaydedildi.', 'success');
+                }
+            };
+
+            const handleAnnouncementAction = async (payload) => {
+                const res = await fetch('/api/admin/announcements', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    setAnnouncements(data.announcements);
+                    setAuditLogs(data.auditLogs);
+                    notify('Güncellendi', 'Duyurular güncellendi.', 'success');
+                }
+            };
+
+            const filteredLogs = auditLogs.filter(l => {
+                const catOk = logCategory === 'ALL' || l.category === logCategory;
+                const failOk = !onlyFailedLogs || !l.success;
+                const q = logSearch.toLowerCase();
+                const textOk = !q || l.user.toLowerCase().includes(q) || (l.kullaniciId || '').toLowerCase().includes(q) || l.action.toLowerCase().includes(q) || l.detail.toLowerCase().includes(q);
+                return catOk && failOk && textOk;
+            });
+
+            return (
+                <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-7 space-y-6">
+                    <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                        <div>
+                            <div className="text-xs font-extrabold text-amber-700 uppercase">Merkezi Kimlik ve Oturum Yönetimi</div>
+                            <h1 className="text-xl sm:text-2xl font-extrabold text-[#0B2447]">SSO Sistem Yöneticisi Konsolu</h1>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1.5 rounded-2xl">
+                            {[
+                                { id: 'apps', label: 'Otomasyon Ekle / Çıkar' },
+                                { id: 'sessions', label: 'Kullanıcı ID Oturum Kapatma' },
+                                { id: 'announcements', label: 'Duyurular' },
+                                { id: 'logs', label: `Sistem Logları (${filteredLogs.length})` }
+                            ].map(t => (
+                                <button
+                                    key={t.id}
+                                    onClick={() => setTab(t.id)}
+                                    className={`px-3.5 py-2 rounded-xl text-xs font-bold transition ${tab === t.id ? 'bg-[#0B2447] text-amber-300' : 'text-slate-600 hover:text-[#0B2447]'}`}
+                                >
+                                    {t.label}
+                                </button>
+                            ))}
+                            <button onClick={onBack} className="px-3.5 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-white">Portala Dön</button>
+                        </div>
+                    </div>
+
+                    {tab === 'apps' && (
+                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                            <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200 p-6 shadow-sm h-fit space-y-3">
+                                <h2 className="text-base font-extrabold text-[#0B2447]">Yeni Otomasyon Bağla</h2>
+                                <p className="text-xs text-slate-500">
+                                    Otomasyona doğrudan girildiğinde SSO'ya yönlendirilir; SSO'dan girişte dönüş (callback) adresine JWT ile geçer.
+                                </p>
+                                <input value={newAppName} onChange={e => setNewAppName(e.target.value)} placeholder="Otomasyon Adı (Örn: Erasmus Otomasyonu)" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs" />
+                                <input value={newAppDesc} onChange={e => setNewAppDesc(e.target.value)} placeholder="Kısa Açıklama" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs" />
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Otomasyon / Giriş Adresi (Uygulama URL)</label>
+                                    <input value={newAppUrl} onChange={e => setNewAppUrl(e.target.value)} placeholder="https://erasmus.tf.selcuk.edu.tr" className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-mono" />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 mb-1">Dönüş Adresi (Callback / Redirect URI)</label>
+                                    <input value={newRedirectUri} onChange={e => setNewRedirectUri(e.target.value)} placeholder="https://erasmus.tf.selcuk.edu.tr/callback" className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-mono" />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 mb-1">SSO Giriş Yönlendirme Adresi</label>
+                                    <input value={newSsoLoginUrl} onChange={e => setNewSsoLoginUrl(e.target.value)} placeholder="/" className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-mono" />
+                                </div>
+                                <button
+                                    onClick={() => {
+                                        if (!newAppName.trim()) return;
+                                        handleAppAction({ action: 'create', name: newAppName, desc: newAppDesc, appUrl: newAppUrl, redirectUri: newRedirectUri, ssoLoginUrl: newSsoLoginUrl });
+                                        setNewAppName(''); setNewAppDesc(''); setNewAppUrl(''); setNewRedirectUri(''); setNewSsoLoginUrl('/');
+                                    }}
+                                    className="w-full py-3 rounded-xl bg-[#0B2447] hover:bg-[#19376D] text-white text-xs font-bold"
+                                >
+                                    Otomasyonu Kaydet
+                                </button>
+                            </div>
+
+                            <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-3">
+                                <h2 className="text-base font-extrabold text-[#0B2447]">Kayıtlı Otomasyonlar ({applications.length})</h2>
+                                <div className="space-y-2.5 max-h-[560px] overflow-y-auto pr-1">
+                                    {applications.map(app => (
+                                        <div key={app.id} className="p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                                            <div className="space-y-0.5">
+                                                <div className="font-extrabold text-[#0B2447]">{app.name} <span className="font-mono text-[10px] text-slate-400">({app.code})</span></div>
+                                                <div className="font-mono text-[10px] text-slate-500">Giriş: {app.appUrl}</div>
+                                                <div className="font-mono text-[10px] text-slate-500">Dönüş: {app.redirectUri}</div>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                                {['Aktif', 'Bakımda', 'Pasif'].map(st => (
+                                                    <button
+                                                        key={st}
+                                                        onClick={() => handleAppAction({ action: 'status', id: app.id, status: st, maintenanceMsg: st === 'Bakımda' ? 'Planlı sistem bakımı yapılmaktadır.' : '' })}
+                                                        className={`px-2.5 py-1 rounded-lg font-bold border ${app.status === st ? 'bg-[#0B2447] text-white border-[#0B2447]' : 'bg-white text-slate-600 border-slate-200'}`}
+                                                    >
+                                                        {st}
+                                                    </button>
+                                                ))}
+                                                {!app.isLiveImplemented && (
+                                                    <button onClick={() => handleAppAction({ action: 'delete', id: app.id })} className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 font-bold">
+                                                        Kaldır
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {tab === 'sessions' && (
+                        <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-5">
+                            <div>
+                                <h2 className="text-base font-extrabold text-[#0B2447]">Kullanıcı ID ile Oturum Kapatma & Bekleme Süresi Kontrolü</h2>
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                    İlgili kullanıcının <code className="font-mono font-bold text-[#19376D]">Kullanıcı ID</code> bilgisini girerek aktif oturumlarını kapatabilir veya 5+ hatalı giriş sonrası oluşan kademeli bekleme süresini sıfırlayabilirsiniz.
+                                </p>
+                            </div>
+
+                            <form onSubmit={searchSessionsByUserId} className="flex flex-col sm:flex-row gap-2.5">
+                                <input type="text" value={userIdQuery} onChange={e => setUserIdQuery(e.target.value)} placeholder="Kullanıcı ID girin (Örn: SU-OGR-213311042)" className="flex-1 px-4 py-3 rounded-xl border border-slate-300 text-xs font-mono font-bold" />
+                                <button type="submit" className="px-6 py-3 rounded-xl bg-[#0B2447] hover:bg-[#19376D] text-white text-xs font-bold">
+                                    {searchingUser ? 'Sorgulanıyor...' : 'Kullanıcı ID Sorgula'}
+                                </button>
+                            </form>
+
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span className="text-slate-500 font-semibold">Hızlı ID Seç:</span>
+                                {['SU-OGR-213311042', 'SU-AKD-198401', 'SU-OGR-263311095', 'SU-ADM-9001'].map(id => (
+                                    <button key={id} type="button" onClick={() => setUserIdQuery(id)} className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 font-mono font-bold text-[#0B2447]">
+                                        {id}
+                                    </button>
+                                ))}
+                            </div>
+
+                            <div className="space-y-3">
+                                {matchedUsers.map(u => (
+                                    <div key={u.kullaniciId} className="p-5 rounded-2xl border border-slate-200 bg-slate-50/50 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                                        <div className="space-y-1">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <span className="font-mono text-xs font-extrabold px-2.5 py-0.5 rounded bg-[#0B2447] text-amber-300">{u.kullaniciId}</span>
+                                                <span className="text-sm font-extrabold text-[#0B2447]">{u.adSoyad}</span>
+                                                <span className="text-xs text-slate-500">({u.username})</span>
+                                                {u.remainingMinutes > 0 && (
+                                                    <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-extrabold">
+                                                        Bekleme: {u.remainingMinutes} dk
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="text-xs text-slate-600">
+                                                Aktif Oturum: <strong>{u.activeSessions.length}</strong> • Üst Üste Hatalı Deneme: <strong>{u.failedAttempts}</strong>
+                                            </div>
+                                        </div>
+
+                                        <div className="flex flex-wrap gap-2 shrink-0">
+                                            {u.remainingMinutes > 0 && (
+                                                <button onClick={() => handleRevokeByUserId(u.kullaniciId, true)} className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold">
+                                                    Beklemeyi Sıfırla
+                                                </button>
+                                            )}
+                                            <button onClick={() => handleRevokeByUserId(u.kullaniciId, false)} className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold">
+                                                Oturumları Kapat
+                                            </button>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {tab === 'announcements' && (
+                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                            <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200 p-6 shadow-sm h-fit space-y-3">
+                                <h2 className="text-base font-extrabold text-[#0B2447]">Yeni Merkezi Duyuru Yayınla</h2>
+                                <input value={duyTitle} onChange={e => setDuyTitle(e.target.value)} placeholder="Duyuru Başlığı" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs" />
+                                <textarea value={duyBody} onChange={e => setDuyBody(e.target.value)} rows="3" placeholder="Duyuru içeriği..." className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs"></textarea>
+                                <select value={duyType} onChange={e => setDuyType(e.target.value)} className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-bold">
+                                    <option value="info">Bilgilendirme Duyurusu</option>
+                                    <option value="warning">Bakım / Önemli Uyarı</option>
+                                </select>
+                                <button
+                                    onClick={() => {
+                                        if (!duyTitle.trim()) return;
+                                        handleAnnouncementAction({ action: 'create', title: duyTitle, body: duyBody, type: duyType });
+                                        setDuyTitle(''); setDuyBody('');
+                                    }}
+                                    className="w-full py-3 rounded-xl bg-[#0B2447] hover:bg-[#19376D] text-white text-xs font-bold"
+                                >
+                                    Duyuruyu Yayınla
+                                </button>
+                            </div>
+
+                            <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-3">
+                                <h2 className="text-base font-extrabold text-[#0B2447]">Yayınlanan Duyurular ({announcements.length})</h2>
+                                {announcements.map(d => (
+                                    <div key={d.id} className="p-4 rounded-2xl border border-slate-200 flex items-start justify-between gap-3 text-xs">
+                                        <div>
+                                            <div className="font-extrabold text-[#0B2447]">{d.title} <span className="font-mono text-[10px] text-slate-400">({d.date})</span></div>
+                                            <div className="text-slate-600 mt-1">{d.body}</div>
+                                        </div>
+                                        <div className="flex gap-1.5 shrink-0">
+                                            <button onClick={() => handleAnnouncementAction({ action: 'toggle', id: d.id })} className="px-2.5 py-1 rounded-lg border border-slate-300 font-bold">
+                                                {d.active ? 'Gizle' : 'Yayınla'}
+                                            </button>
+                                            <button onClick={() => handleAnnouncementAction({ action: 'delete', id: d.id })} className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 font-bold">
+                                                Sil
+                                            </button>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* GELİŞMİŞ FİLTRELİ LOG EKRANI */}
+                    {tab === 'logs' && (
+                        <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
+                            <div className="flex flex-col gap-3">
+                                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                    <div>
+                                        <h2 className="text-base font-extrabold text-[#0B2447]">Merkezi Sistem ve Güvenlik Denetim Kayıtları</h2>
+                                        <p className="text-xs text-slate-500">Üst üste 5. ve sonraki her hatalı giriş, kademeli bekleme ve e-posta kodları burada listelenir.</p>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <input
+                                            value={logSearch}
+                                            onChange={e => setLogSearch(e.target.value)}
+                                            placeholder="Kullanıcı ID, kullanıcı veya detay ara..."
+                                            className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => setOnlyFailedLogs(v => !v)}
+                                            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${onlyFailedLogs ? 'bg-rose-600 text-white border-rose-600' : 'bg-slate-50 text-slate-700 border-slate-200'}`}
+                                        >
+                                            Sadece Güvenlik / Hatalı
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="flex flex-wrap gap-1.5">
+                                    {[
+                                        { id: 'ALL', label: 'Tümü' },
+                                        { id: 'SECURITY', label: 'Güvenlik (5+ Hatalı)' },
+                                        { id: 'AUTH', label: 'Kimlik / JWT' },
+                                        { id: 'ADMIN', label: 'Yönetim' },
+                                        { id: 'STAJ', label: 'Staj İşlemleri' }
+                                    ].map(c => (
+                                        <button
+                                            key={c.id}
+                                            onClick={() => setLogCategory(c.id)}
+                                            className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${logCategory === c.id ? 'bg-[#0B2447] text-white border-[#0B2447]' : 'bg-slate-50 text-slate-600 border-slate-200'}`}
+                                        >
+                                            {c.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left border-collapse text-xs">
+                                    <thead>
+                                        <tr className="border-b border-slate-200 text-slate-500 font-bold">
+                                            <th className="py-2.5 px-3">Zaman</th>
+                                            <th className="py-2.5 px-3">Kategori</th>
+                                            <th className="py-2.5 px-3">Kullanıcı / ID</th>
+                                            <th className="py-2.5 px-3">Olay Kodu</th>
+                                            <th className="py-2.5 px-3">Detay</th>
+                                            <th className="py-2.5 px-3">IP</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                        {filteredLogs.length === 0 ? (
+                                            <tr><td colSpan="6" className="py-6 text-center text-slate-400">Seçili filtreye uygun kayıt bulunamadı.</td></tr>
+                                        ) : filteredLogs.map(log => (
+                                            <tr key={log.id} className="hover:bg-slate-50">
+                                                <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">{log.time}</td>
+                                                <td className="py-2.5 px-3 font-mono text-[10px] font-extrabold text-[#19376D]">{log.category}</td>
+                                                <td className="py-2.5 px-3 font-bold text-[#0B2447] whitespace-nowrap">{log.user} <span className="font-mono text-[10px] text-slate-400">({log.kullaniciId})</span></td>
+                                                <td className="py-2.5 px-3">
+                                                    <span className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${log.success ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-700 border border-rose-200'}`}>
+                                                        {log.action}
+                                                    </span>
+                                                </td>
+                                                <td className="py-2.5 px-3 text-slate-700">{log.detail}</td>
+                                                <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500">{log.ip}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
